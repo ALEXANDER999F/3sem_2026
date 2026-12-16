@@ -1,0 +1,942 @@
+name: Homework 6 and 7 checks
+on:
+  push:
+    branches: [hw-67-checks]
+permissions: {}
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Compile and test on Linux
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('task_6/monitor.c')
+          p.parent.mkdir(parents=True, exist_ok=True)
+          p.write_text(r'''#define _POSIX_C_SOURCE 200809L
+          #include <errno.h>
+          #include <fcntl.h>
+          #include <limits.h>
+          #include <poll.h>
+          #include <signal.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/file.h>
+          #include <sys/socket.h>
+          #include <sys/stat.h>
+          #include <sys/time.h>
+          #include <sys/un.h>
+          #include <sys/wait.h>
+          #include <time.h>
+          #include <unistd.h>
+          
+          #ifndef PROC_ROOT
+          #define PROC_ROOT "/proc"
+          #endif
+          
+          static volatile sig_atomic_t stopping;
+          static int server = -1, lockfd = -1, owned_socket, last_error;
+          static long target, period = 1000;
+          static unsigned long sample;
+          static char session[80];
+          
+          static void fail(const char *s) { perror(s); exit(1); }
+          static void stop(int sig) { (void)sig; stopping = 1; }
+          static double now(void)
+          {
+              struct timespec t;
+              if (clock_gettime(CLOCK_MONOTONIC, &t)) fail("clock_gettime");
+              return t.tv_sec + t.tv_nsec / 1e9;
+          }
+          
+          static long number(const char *s)
+          {
+              char *end;
+              errno = 0;
+              long n = strtol(s, &end, 10);
+              return errno || !*s || *end || n < 0 ? -1 : n;
+          }
+          
+          static int copy(const char *path, FILE *out)
+          {
+              FILE *in = fopen(path, "r");
+              if (!in) return -1;
+              char buf[8192]; size_t n;
+              int error = 0;
+              while ((n = fread(buf, 1, sizeof(buf), in)))
+                  if (fwrite(buf, 1, n, out) != n) { error = 1; break; }
+              if (ferror(in)) error = 1;
+              int saved = errno;
+              fclose(in);
+              errno = saved;
+              return error ? -1 : 0;
+          }
+          
+          static int copy_file(const char *from, const char *to)
+          {
+              FILE *out = fopen(to, "w");
+              if (!out) return -1;
+              int result = copy(from, out);
+              if (fclose(out)) result = -1;
+              return result;
+          }
+          
+          static int run(char *const args[], int output)
+          {
+              pid_t pid = fork();
+              if (pid < 0) return -1;
+              if (!pid) {
+                  if (dup2(output, STDOUT_FILENO) < 0) _exit(126);
+                  execvp(args[0], args);
+                  _exit(127);
+              }
+              int status;
+              while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return -1;
+              return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+          }
+          
+          static void stamp(FILE *f, unsigned long n)
+          {
+              struct timespec t; struct tm utc; char text[32];
+              clock_gettime(CLOCK_REALTIME, &t);
+              gmtime_r(&t.tv_sec, &utc);
+              strftime(text, sizeof(text), "%Y-%m-%dT%H:%M:%S", &utc);
+              fprintf(f, "%lu\t%s.%09ldZ\n", n, text, t.tv_nsec);
+          }
+          
+          static int begin(long pid)
+          {
+              char proc[128], folder[80], initial[128], current[128], index[128];
+              snprintf(proc, sizeof(proc), PROC_ROOT "/%ld/maps", pid);
+              snprintf(folder, sizeof(folder), "pid-%ld-XXXXXX", pid);
+              if (!mkdtemp(folder)) return -1;
+              snprintf(initial, sizeof(initial), "%s/initial.maps", folder);
+              snprintf(current, sizeof(current), "%s/current.maps", folder);
+              snprintf(index, sizeof(index), "%s/timeline.tsv", folder);
+              if (copy_file(proc, initial) || copy_file(initial, current)) goto bad;
+              FILE *f = fopen(index, "w");
+              if (!f) goto bad;
+              stamp(f, 0);
+              if (fclose(f)) goto bad;
+              strcpy(session, folder); target = pid; sample = 0; last_error = 0;
+              return 0;
+          bad: {
+              int saved = errno;
+              unlink(initial); unlink(current); unlink(index); rmdir(folder);
+              errno = saved; return -1;
+          }
+          }
+          
+          static int take_sample(void)
+          {
+              char proc[128], current[128], next[128], delta[128], index[128];
+              snprintf(proc, sizeof(proc), PROC_ROOT "/%ld/maps", target);
+              snprintf(current, sizeof(current), "%s/current.maps", session);
+              snprintf(next, sizeof(next), "%s/next.maps", session);
+              snprintf(delta, sizeof(delta), "%s/%08lu.diff", session, sample + 1);
+              snprintf(index, sizeof(index), "%s/timeline.tsv", session);
+              if (copy_file(proc, next)) { unlink(next); return -1; }
+              int fd = open(delta, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+              if (fd < 0) { unlink(next); return -1; }
+              char *args[] = {"diff", "-U0", "-L", "maps", "-L", "maps", current, next, NULL};
+              int result = run(args, fd);
+              int closed = close(fd);
+              if ((result != 0 && result != 1) || closed) {
+                  unlink(next); unlink(delta); errno = EIO; return -1;
+              }
+              /* Даже при отсутствии изменений сохраняем пустой diff и время семпла. */
+              if (rename(next, current)) { unlink(next); unlink(delta); return -1; }
+              ++sample;
+              FILE *f = fopen(index, "a");
+              if (!f) fail("timeline");
+              stamp(f, sample);
+              if (fclose(f)) fail("timeline write");
+              return 0;
+          }
+          
+          static void command(char *line, FILE *out)
+          {
+              char op[20], a[32], b[32], extra;
+              int n = sscanf(line, "%19s %31s %31s %c", op, a, b, &extra);
+              if (n == 1 && !strcmp(op, "status")) {
+                  fprintf(out, "pid=%ld period_ms=%ld sample=%lu session=%s error=%d\n",
+                          target, period, sample, session, last_error);
+              } else if (n == 2 && !strcmp(op, "period") && number(a) >= 10 && number(a) <= 3600000) {
+                  period = number(a); fprintf(out, "OK period_ms=%ld\n", period);
+              } else if (n == 2 && !strcmp(op, "pid") && number(a) > 0 && number(a) <= INT_MAX) {
+                  if (begin(number(a))) fprintf(out, "ERR %s\n", strerror(errno));
+                  else fprintf(out, "OK session=%s\n", session);
+              } else if (n == 1 && !strcmp(op, "now")) {
+                  if (take_sample()) { last_error = errno; fprintf(out, "ERR %s\n", strerror(errno)); }
+                  else { last_error = 0; fprintf(out, "OK sample=%lu\n", sample); }
+              } else if (n >= 1 && n <= 3 && !strcmp(op, "diff")) {
+                  long count = n >= 2 ? number(a) : 1, back = n == 3 ? number(b) : 0;
+                  if (count < 1 || back < 0 || (unsigned long)back > sample ||
+                      (unsigned long)count > sample - (unsigned long)back) {
+                      fputs("ERR unavailable sample range\n", out); return;
+                  }
+                  unsigned long end = sample - (unsigned long)back;
+                  for (unsigned long i = end - (unsigned long)count + 1; i <= end; ++i) {
+                      char path[128];
+                      snprintf(path, sizeof(path), "%s/%08lu.diff", session, i);
+                      fprintf(out, "--- sample %lu ---\n", i);
+                      if (copy(path, out)) break;
+                  }
+              } else if (n == 1 && !strcmp(op, "quit")) {
+                  stopping = 1; fputs("OK stopped\n", out);
+              } else fputs("Commands: status | period MS | pid PID | now | diff [COUNT [BACK]] | quit\n", out);
+              fflush(out);
+          }
+          
+          static void cleanup(void)
+          {
+              if (server >= 0) close(server);
+              if (owned_socket) { unlink("control.sock"); unlink("monitor.pid"); }
+              if (lockfd >= 0) close(lockfd);
+          }
+          
+          static int control(const char *dir, const char *text)
+          {
+              if (strchr(text, '\n') || strlen(text) > 200) return 1;
+              if (chdir(dir)) fail("storage directory");
+              int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+              if (fd < 0) fail("socket");
+              struct sockaddr_un addr = {.sun_family = AF_UNIX};
+              strcpy(addr.sun_path, "control.sock");
+              if (connect(fd, (struct sockaddr *)&addr, sizeof(addr))) fail("connect");
+              char request[256];
+              int size = snprintf(request, sizeof(request), "%s\n", text);
+              if (write(fd, request, (size_t)size) != size) fail("command write");
+              shutdown(fd, SHUT_WR);
+              FILE *f = fdopen(fd, "r");
+              if (!f) fail("fdopen");
+              char buf[8192]; size_t n;
+              while ((n = fread(buf, 1, sizeof(buf), f))) fwrite(buf, 1, n, stdout);
+              int error = ferror(f); fclose(f);
+              return error != 0;
+          }
+          
+          static int restore(const char *dir, long last, const char *output)
+          {
+              if (last < 0) return 1;
+              char path[PATH_MAX];
+              int fd = open(output, O_WRONLY | O_CREAT | O_EXCL, 0600);
+              if (fd < 0) fail("new output");
+              FILE *out = fdopen(fd, "w");
+              if (!out) fail("fdopen");
+              if (snprintf(path, sizeof(path), "%s/initial.maps", dir) >= (int)sizeof(path)) fail("path");
+              int error = copy(path, out);
+              if (fclose(out)) error = -1;
+              int nullfd = open("/dev/null", O_WRONLY);
+              if (nullfd < 0) error = -1;
+              for (long i = 1; !error && i <= last; ++i) {
+                  struct stat st;
+                  if (snprintf(path, sizeof(path), "%s/%08ld.diff", dir, i) >= (int)sizeof(path) || stat(path, &st)) { error = -1; break; }
+                  if (!st.st_size) continue;
+                  char *args[] = {"patch", "-s", "-f", (char *)output, path, NULL};
+                  if (run(args, nullfd)) error = -1;
+              }
+              if (nullfd >= 0) close(nullfd);
+              if (error) { unlink(output); fputs("Restore failed\n", stderr); return 1; }
+              return 0;
+          }
+          
+          int main(int argc, char **argv)
+          {
+              signal(SIGPIPE, SIG_IGN);
+              if (argc == 4 && !strcmp(argv[1], "-c")) return control(argv[2], argv[3]);
+              if (argc == 5 && !strcmp(argv[1], "-r")) return restore(argv[2], number(argv[3]), argv[4]);
+              int daemon = argc > 1 && !strcmp(argv[1], "-d");
+              int first = argc > 1 && (!strcmp(argv[1], "-i") || daemon) ? 2 : 1;
+              if (argc < first + 2 || argc > first + 3 || number(argv[first]) <= 0 || number(argv[first]) > INT_MAX) {
+                  fprintf(stderr, "Usage: %s [-i|-d] PID storage [MS]\n       %s -c storage 'command'\n       %s -r session sample new_output\n", argv[0], argv[0], argv[0]); return 1;
+              }
+              if (argc == first + 3) period = number(argv[first + 2]);
+              if (period < 10 || period > 3600000) { fputs("Period: 10..3600000 ms\n", stderr); return 1; }
+              if (daemon) {
+                  long maxfd = sysconf(_SC_OPEN_MAX);
+                  for (int fd = 3; fd < maxfd; ++fd) close(fd);
+              }
+              umask(0077);
+              if (mkdir(argv[first + 1], 0700) && errno != EEXIST) fail("mkdir");
+              if (chdir(argv[first + 1])) fail("chdir");
+              lockfd = open(".lock", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+              if (lockfd < 0 || flock(lockfd, LOCK_EX | LOCK_NB)) fail("another monitor is running");
+              atexit(cleanup);
+              if (begin(number(argv[first]))) fail("read /proc/PID/maps");
+              server = socket(AF_UNIX, SOCK_STREAM, 0);
+              if (server < 0) fail("socket");
+              fcntl(server, F_SETFD, FD_CLOEXEC);
+              struct sockaddr_un addr = {.sun_family = AF_UNIX};
+              strcpy(addr.sun_path, "control.sock");
+              struct stat st;
+              if (!lstat(addr.sun_path, &st)) {
+                  if (!S_ISSOCK(st.st_mode)) { errno = EEXIST; fail("control.sock"); }
+                  if (unlink(addr.sun_path)) fail("old socket");
+              }
+              if (bind(server, (struct sockaddr *)&addr, sizeof(addr))) fail("bind");
+              owned_socket = 1;
+              if (listen(server, 4)) fail("listen");
+              if (daemon) {
+                  pid_t pid = fork();
+                  if (pid < 0) fail("fork");
+                  if (pid > 0) { int status; waitpid(pid, &status, 0); _exit(WIFEXITED(status) ? WEXITSTATUS(status) : 1); }
+                  if (setsid() < 0) fail("setsid");
+                  pid = fork();
+                  if (pid < 0) fail("fork");
+                  if (pid > 0) _exit(0);
+                  int in = open("/dev/null", O_RDONLY), log = open("monitor.log", O_WRONLY | O_CREAT | O_APPEND, 0600);
+                  if (in < 0 || log < 0 || dup2(in, 0) < 0 || dup2(log, 1) < 0 || dup2(log, 2) < 0) fail("stdio");
+                  close(in); close(log);
+              }
+              struct sigaction sa = {.sa_handler = stop};
+              sigemptyset(&sa.sa_mask);
+              sigaction(SIGTERM, &sa, NULL); sigaction(SIGINT, &sa, NULL);
+              signal(SIGHUP, SIG_IGN); signal(SIGQUIT, SIG_IGN);
+              signal(SIGTSTP, SIG_IGN); signal(SIGTTIN, SIG_IGN); signal(SIGTTOU, SIG_IGN);
+              FILE *pidfile = fopen("monitor.pid", "w");
+              if (!pidfile) fail("pidfile");
+              fprintf(pidfile, "%ld\n", (long)getpid());
+              if (fclose(pidfile)) fail("pidfile write");
+              printf("READY pid=%ld session=%s\n", (long)getpid(), session); fflush(stdout);
+              int input = !daemon;
+              double deadline = now() + period / 1000.0;
+              while (!stopping) {
+                  double remaining = (deadline - now()) * 1000.0;
+                  int timeout = remaining > 0 ? (int)remaining + 1 : 0;
+                  struct pollfd fds[] = {{server, POLLIN, 0}, {input ? 0 : -1, POLLIN, 0}};
+                  int ready = poll(fds, 2, timeout);
+                  if (ready < 0 && errno != EINTR) fail("poll");
+                  long old_period = period;
+                  if (ready > 0 && (fds[0].revents & POLLIN)) {
+                      int fd = accept(server, NULL, NULL);
+                      if (fd >= 0) {
+                          fcntl(fd, F_SETFD, FD_CLOEXEC);
+                          struct timeval limit = {2, 0};
+                          setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit));
+                          setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof(limit));
+                          char line[256]; size_t used = 0;
+                          while (used < sizeof(line) - 1) {
+                              ssize_t got = read(fd, line + used, 1);
+                              if (got != 1 || line[used++] == '\n') break;
+                          }
+                          line[used] = 0;
+                          FILE *io = fdopen(fd, "w");
+                          if (io) { if (used && line[used - 1] == '\n') command(line, io); fclose(io); }
+                          else close(fd);
+                      }
+                  }
+                  if (ready > 0 && (fds[1].revents & (POLLIN | POLLHUP))) {
+                      char line[256];
+                      if (fgets(line, sizeof(line), stdin)) command(line, stdout);
+                      else input = 0;
+                  }
+                  if (old_period != period) deadline = now() + period / 1000.0;
+                  if (!stopping && now() >= deadline) {
+                      if (take_sample()) {
+                          if (!last_error) fprintf(stderr, "Sample failed: %s\n", strerror(errno));
+                          last_error = errno;
+                      } else last_error = 0;
+                      deadline += period / 1000.0;
+                      if (deadline < now()) deadline = now() + period / 1000.0;
+                  }
+              }
+              return 0;
+          }
+          ''')
+          p = Path('task_7/common.h')
+          p.parent.mkdir(parents=True, exist_ok=True)
+          p.write_text(r'''#ifndef COMMON_H
+          #define COMMON_H
+          #define _POSIX_C_SOURCE 200809L
+          #include <errno.h>
+          #include <fcntl.h>
+          #include <inttypes.h>
+          #include <poll.h>
+          #include <signal.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/stat.h>
+          #include <time.h>
+          #include <unistd.h>
+          
+          #define LINE 512
+          #define LIMIT 64
+          #define TIMEOUT 5000
+          
+          static inline void fail(const char *s) { perror(s); exit(1); }
+          
+          static inline double monotonic(void)
+          {
+              struct timespec t;
+              clock_gettime(CLOCK_MONOTONIC, &t);
+              return t.tv_sec + t.tv_nsec / 1e9;
+          }
+          
+          static inline int wait_fd(int fd, short events)
+          {
+              struct pollfd p = {fd, events, 0};
+              int n = poll(&p, 1, TIMEOUT);
+              if (n > 0 && (p.revents & events)) return 0;
+              if (n == 0) errno = ETIMEDOUT;
+              else if (n > 0) errno = EPIPE;
+              return -1;
+          }
+          
+          static inline int send_all(int fd, const void *data, size_t size)
+          {
+              const char *p = data;
+              double deadline = monotonic() + TIMEOUT / 1000.0;
+              while (size) {
+                  if (monotonic() >= deadline) { errno = ETIMEDOUT; return -1; }
+                  ssize_t n = write(fd, p, size);
+                  if (n > 0) { p += n; size -= (size_t)n; }
+                  else if (n < 0 && errno == EINTR) return -1;
+                  else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                      if (wait_fd(fd, POLLOUT)) return -1;
+                  } else return -1;
+              }
+              return 0;
+          }
+          
+          static inline ssize_t receive(int fd, void *data, size_t size)
+          {
+              for (;;) {
+                  if (wait_fd(fd, POLLIN)) return -1;
+                  ssize_t n = read(fd, data, size);
+                  if (n >= 0) return n;
+                  if (errno != EAGAIN && errno != EWOULDBLOCK) return -1;
+              }
+          }
+          
+          static inline int read_line(int fd, char *line)
+          {
+              for (size_t i = 0; i < LINE - 1; ++i) {
+                  if (receive(fd, line + i, 1) != 1) return -1;
+                  if (line[i] == '\n') { line[i] = 0; return 0; }
+              }
+              errno = EMSGSIZE;
+              return -1;
+          }
+          
+          static inline int fifo_open(const char *path)
+          {
+              int fd = open(path, O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+              struct stat s;
+              if (fd < 0) return -1;
+              if (fstat(fd, &s) || !S_ISFIFO(s.st_mode) || s.st_uid != getuid()) {
+                  close(fd); errno = EINVAL; return -1;
+              }
+              return fd;
+          }
+          
+          static inline int filename_ok(const char *name)
+          {
+              return *name && strlen(name) <= 255 && !strchr(name, '/') &&
+                     !strpbrk(name, " \t\r\n") && strcmp(name, ".") && strcmp(name, "..");
+          }
+          #endif
+          ''')
+          p = Path('task_7/server.c')
+          p.parent.mkdir(parents=True, exist_ok=True)
+          p.write_text(r'''#include "common.h"
+          #include <pthread.h>
+          #include <sys/select.h>
+          
+          typedef struct {
+              int tx, rx, busy, closing;
+              pthread_t thread;
+              size_t used;
+              time_t active;
+              char line[LINE], pending[LINE];
+          } Client;
+          typedef struct { int slot, rx; char name[256]; } Job;
+          
+          static Client clients[LIMIT];
+          static int root = -1, command = -1, done[2] = {-1, -1};
+          static char command_path[4096];
+          static volatile sig_atomic_t stopping;
+          static void stop(int sig) { (void)sig; stopping = 1; }
+          
+          static void disconnect(int i)
+          {
+              close(clients[i].tx);
+              close(clients[i].rx);
+              clients[i] = (Client){.tx = -1, .rx = -1};
+          }
+          
+          static void *transfer(void *ptr)
+          {
+              Job *j = ptr;
+              char buf[65536], header[LINE];
+              struct stat st;
+              int fd = openat(root, j->name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+              int error = fd < 0 ? errno : 0;
+              if (!error && fstat(fd, &st)) error = errno;
+              if (!error && !S_ISREG(st.st_mode)) error = EINVAL;
+              if (error) {
+                  snprintf(header, sizeof(header), "ERR %d\n", error);
+                  send_all(j->rx, header, strlen(header));
+              } else {
+                  snprintf(header, sizeof(header), "OK %ju\n", (uintmax_t)st.st_size);
+                  uintmax_t left = (uintmax_t)st.st_size;
+                  if (!send_all(j->rx, header, strlen(header))) {
+                      while (left) {
+                          size_t size = left < sizeof(buf) ? (size_t)left : sizeof(buf);
+                          ssize_t n = read(fd, buf, size);
+                          if (n < 0 && errno == EINTR) continue;
+                          if (n <= 0 || send_all(j->rx, buf, (size_t)n)) break;
+                          left -= (size_t)n;
+                      }
+                  }
+              }
+              if (fd >= 0) close(fd);
+              unsigned char slot = (unsigned char)j->slot;
+              while (write(done[1], &slot, 1) < 0 && errno == EINTR) {}
+              free(j);
+              return NULL;
+          }
+          
+          static void register_client(const char *line)
+          {
+              char txpath[200], rxpath[200], extra;
+              if (sscanf(line, "REGISTER %199s %199s %c", txpath, rxpath, &extra) != 2) return;
+              int tx = fifo_open(txpath), rx = fifo_open(rxpath), slot = -1;
+              struct stat a, b;
+              if (tx < 0 || rx < 0 || tx >= FD_SETSIZE || rx >= FD_SETSIZE) goto reject;
+              if (fstat(tx, &a) || fstat(rx, &b) || (a.st_dev == b.st_dev && a.st_ino == b.st_ino)) goto reject;
+              for (int i = 0; i < LIMIT; ++i) {
+                  if (clients[i].tx < 0) { if (slot < 0) slot = i; continue; }
+                  struct stat other;
+                  if (fstat(clients[i].tx, &other) == 0 && a.st_dev == other.st_dev && a.st_ino == other.st_ino) goto reject;
+              }
+              if (slot < 0) goto reject;
+              /* Короткий ACK не может заполнить пустой FIFO нового клиента. */
+              if (write(rx, "ACK\n", 4) != 4) goto reject;
+              clients[slot] = (Client){.tx = tx, .rx = rx, .active = time(NULL)};
+              return;
+          reject:
+              if (rx >= 0) { (void)write(rx, "ERR registration\n", 17); close(rx); }
+              if (tx >= 0) close(tx);
+          }
+          
+          static void request(int i, const char *line)
+          {
+              Client *c = &clients[i];
+              c->active = time(NULL);
+              if (!strcmp(line, "QUIT")) { c->closing = 1; return; }
+              if (c->busy) {
+                  if (*c->pending) c->closing = 1;
+                  else strcpy(c->pending, line);
+                  return;
+              }
+              if (strncmp(line, "GET ", 4) || !filename_ok(line + 4)) {
+                  (void)write(c->rx, "ERR request\n", 12); return;
+              }
+              Job *j = malloc(sizeof(*j));
+              if (!j) { c->closing = 1; return; }
+              *j = (Job){.slot = i, .rx = c->rx};
+              strcpy(j->name, line + 4);
+              int error = pthread_create(&c->thread, NULL, transfer, j);
+              if (error) { free(j); c->closing = 1; }
+              else c->busy = 1;
+          }
+          
+          static void consume(int fd, char *line, size_t *used, int client)
+          {
+              char buf[LINE];
+              ssize_t n = read(fd, buf, sizeof(buf));
+              if (n <= 0) return;
+              for (ssize_t k = 0; k < n; ++k) {
+                  if (buf[k] == '\n') {
+                      if (*used < LINE) {
+                          line[*used] = 0;
+                          if (client < 0) register_client(line); else request(client, line);
+                      }
+                      *used = 0;
+                  } else if (*used < LINE - 1) line[(*used)++] = buf[k];
+                  else *used = LINE; /* До конца слишком длинной строки ничего не исполняем. */
+              }
+          }
+          
+          int main(int argc, char **argv)
+          {
+              if (argc != 3) { fprintf(stderr, "Usage: %s files_directory command_fifo\n", argv[0]); return 1; }
+              if (strlen(argv[2]) >= sizeof(command_path)) return 1;
+              strcpy(command_path, argv[2]);
+              root = open(argv[1], O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+              if (root < 0) fail("open directory");
+              if (mkfifo(command_path, 0600)) fail("mkfifo (choose a new path)");
+              command = fifo_open(command_path);
+              if (command < 0 || command >= FD_SETSIZE || pipe(done)) {
+                  unlink(command_path); fail("IPC");
+              }
+              if (done[0] >= FD_SETSIZE || fcntl(done[0], F_SETFL, O_NONBLOCK) < 0) {
+                  unlink(command_path); fail("notification pipe");
+              }
+              for (int i = 0; i < LIMIT; ++i) clients[i].tx = clients[i].rx = -1;
+              struct sigaction sa = {.sa_handler = stop};
+              sigemptyset(&sa.sa_mask);
+              sigaction(SIGINT, &sa, NULL); sigaction(SIGTERM, &sa, NULL);
+              signal(SIGPIPE, SIG_IGN);
+              char line[LINE]; size_t used = 0;
+              printf("READY %s\n", command_path); fflush(stdout);
+              while (!stopping) {
+                  fd_set readset;
+                  FD_ZERO(&readset); FD_SET(command, &readset); FD_SET(done[0], &readset);
+                  int maxfd = command > done[0] ? command : done[0];
+                  for (int i = 0; i < LIMIT; ++i) if (clients[i].tx >= 0) {
+                      FD_SET(clients[i].tx, &readset);
+                      if (clients[i].tx > maxfd) maxfd = clients[i].tx;
+                  }
+                  struct timeval timeout = {1, 0};
+                  int n = select(maxfd + 1, &readset, NULL, NULL, &timeout);
+                  if (n < 0) { if (errno == EINTR) continue; perror("select"); break; }
+                  if (FD_ISSET(done[0], &readset)) {
+                      unsigned char completed[LIMIT];
+                      ssize_t count = read(done[0], completed, sizeof(completed));
+                      for (ssize_t k = 0; k < count; ++k) {
+                          int i = completed[k];
+                          pthread_join(clients[i].thread, NULL);
+                          clients[i].busy = 0; clients[i].active = time(NULL);
+                          if (*clients[i].pending && !clients[i].closing) {
+                              char pending[LINE];
+                              strcpy(pending, clients[i].pending); clients[i].pending[0] = 0;
+                              request(i, pending);
+                          }
+                      }
+                  }
+                  /* Обрабатываем старых клиентов до новых регистраций. */
+                  for (int i = 0; i < LIMIT; ++i) if (clients[i].tx >= 0) {
+                      if (FD_ISSET(clients[i].tx, &readset))
+                          consume(clients[i].tx, clients[i].line, &clients[i].used, i);
+                      if (!clients[i].busy && (clients[i].closing || time(NULL) - clients[i].active >= 30)) disconnect(i);
+                  }
+                  if (FD_ISSET(command, &readset)) consume(command, line, &used, -1);
+              }
+              for (int i = 0; i < LIMIT; ++i) if (clients[i].tx >= 0) {
+                  if (clients[i].busy) pthread_join(clients[i].thread, NULL);
+                  disconnect(i);
+              }
+              close(command); close(root); close(done[0]); close(done[1]);
+              unlink(command_path);
+              return 0;
+          }
+          ''')
+          p = Path('task_7/client.c')
+          p.parent.mkdir(parents=True, exist_ok=True)
+          p.write_text(r'''#include "common.h"
+          
+          static char folder[] = "/tmp/hw7-client-XXXXXX", txpath[200], rxpath[200];
+          static const char *output;
+          static int tx = -1, rx = -1, out = -1, complete;
+          
+          static void cleanup(void)
+          {
+              if (tx >= 0) { (void)write(tx, "QUIT\n", 5); close(tx); }
+              if (rx >= 0) close(rx);
+              if (out >= 0) { close(out); if (!complete) unlink(output); }
+              if (*txpath) unlink(txpath);
+              if (*rxpath) unlink(rxpath);
+              rmdir(folder);
+          }
+          
+          static void interrupted(int sig) { (void)sig; }
+          
+          int main(int argc, char **argv)
+          {
+              if (argc != 4 || !filename_ok(argv[2])) {
+                  fprintf(stderr, "Usage: %s command_fifo filename new_output\n", argv[0]); return 1;
+              }
+              signal(SIGPIPE, SIG_IGN);
+              struct sigaction sa = {.sa_handler = interrupted};
+              sigemptyset(&sa.sa_mask);
+              sigaction(SIGINT, &sa, NULL); sigaction(SIGTERM, &sa, NULL);
+              if (!mkdtemp(folder)) fail("mkdtemp");
+              atexit(cleanup);
+              output = argv[3];
+              out = open(output, O_WRONLY | O_CREAT | O_EXCL, 0600);
+              if (out < 0) fail("new output");
+              snprintf(txpath, sizeof(txpath), "%s/tx", folder);
+              snprintf(rxpath, sizeof(rxpath), "%s/rx", folder);
+              if (mkfifo(txpath, 0600) || mkfifo(rxpath, 0600)) fail("mkfifo");
+              tx = fifo_open(txpath); rx = fifo_open(rxpath);
+              if (tx < 0 || rx < 0) fail("open FIFO");
+              int command = open(argv[1], O_WRONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+              if (command < 0) fail("server FIFO");
+              struct stat st;
+              if (fstat(command, &st) || !S_ISFIFO(st.st_mode)) { close(command); errno = EINVAL; fail("server FIFO"); }
+              char line[LINE];
+              int len = snprintf(line, sizeof(line), "REGISTER %s %s\n", txpath, rxpath);
+              /* Одна запись короче PIPE_BUF: регистрации разных клиентов не смешиваются. */
+              if (wait_fd(command, POLLOUT) || write(command, line, (size_t)len) != len) { close(command); fail("REGISTER"); }
+              close(command);
+              if (read_line(rx, line)) fail("ACK");
+              if (strcmp(line, "ACK")) { fprintf(stderr, "%s\n", line); return 1; }
+              snprintf(line, sizeof(line), "GET %s\n", argv[2]);
+              if (send_all(tx, line, strlen(line)) || read_line(rx, line)) fail("GET");
+              uintmax_t left; char extra;
+              if (sscanf(line, "OK %ju%c", &left, &extra) != 1) { fprintf(stderr, "%s\n", line); return 1; }
+              char buf[65536];
+              while (left) {
+                  size_t size = left < sizeof(buf) ? (size_t)left : sizeof(buf);
+                  ssize_t n = receive(rx, buf, size);
+                  if (n <= 0) { if (!n) errno = EPIPE; fail("file truncated"); }
+                  if (send_all(out, buf, (size_t)n)) fail("output write");
+                  left -= (size_t)n;
+              }
+              if (close(out)) { out = -1; unlink(output); fail("output close"); }
+              out = -1; complete = 1;
+              printf("Saved %s\n", output);
+              return 0;
+          }
+          ''')
+          p = Path('check.py')
+          p.parent.mkdir(parents=True, exist_ok=True)
+          p.write_text(r'''import argparse
+          import concurrent.futures
+          import hashlib
+          import os
+          from pathlib import Path
+          import platform
+          import select
+          import signal
+          import socket
+          import subprocess
+          import tempfile
+          import time
+          
+          p = argparse.ArgumentParser()
+          p.add_argument('--root', type=Path, required=True)
+          p.add_argument('--sanitize', action='store_true')
+          a = p.parse_args()
+          root = a.root.resolve()
+          
+          
+          def run(args, **kw):
+              return subprocess.run([str(x) for x in args], capture_output=True, text=True,
+                                    timeout=20, **kw)
+          
+          
+          def wait_for(check, seconds=8):
+              end = time.monotonic() + seconds
+              while time.monotonic() < end:
+                  value = check()
+                  if value:
+                      return value
+                  time.sleep(.025)
+              raise AssertionError('timeout waiting for condition')
+          
+          
+          def digest(path):
+              return hashlib.sha256(Path(path).read_bytes()).digest()
+          
+          
+          with tempfile.TemporaryDirectory(prefix='hw67-') as tmp:
+              base = Path(tmp)
+              flags = ['-std=c11', '-O2', '-Wall', '-Wextra', '-Wpedantic', '-Werror']
+              if platform.system() == 'Darwin':
+                  flags += ['-D_DARWIN_C_SOURCE']
+              if a.sanitize:
+                  flags += ['-O1', '-g', '-fsanitize=address,undefined', '-fno-omit-frame-pointer']
+          
+              def build(src, name, extra=()):
+                  r = run(['cc', *flags, *extra, src, '-pthread', '-o', base / name])
+                  assert r.returncode == 0, r.stderr
+                  return base / name
+          
+              monitor = build(root / 'task_6/monitor.c', 'monitor')
+              server = build(root / 'task_7/server.c', 'server')
+              client = build(root / 'task_7/client.c', 'client')
+              proc = base / 'proc'
+              (proc / '1001').mkdir(parents=True)
+              (proc / '1002').mkdir()
+              fixture = build(root / 'task_6/monitor.c', 'fixture', [f'-DPROC_ROOT="{proc}"'])
+              maps = proc / '1001/maps'
+              states = [b'1000-2000 r--p 0000 00:01 1 /tmp/a\n',
+                        b'1000-2000 rw-p 0000 00:01 1 /tmp/a\n2000-3000 r--p 0000 00:01 2 /tmp/b\n',
+                        b'2000-3000 r--p 0000 00:01 2 /tmp/b\n', b'']
+              maps.write_bytes(states[0])
+              (proc / '1002/maps').write_bytes(b'4000-5000 r--p 0000 00:01 3 /tmp/c\n')
+              storage = base / 'history'
+              mon = subprocess.Popen([str(fixture), '-i', '1001', str(storage), '600000'],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+          
+              def ctl(command, directory=storage, binary=fixture):
+                  r = run([binary, '-c', directory, command])
+                  assert r.returncode == 0, r.stderr
+                  return r.stdout
+          
+              try:
+                  assert mon.stdout.readline().startswith('READY'), mon.stderr.read()
+                  status = ctl('status')
+                  session = storage / status.split('session=')[1].split()[0]
+                  for i, data in enumerate(states[1:], 1):
+                      maps.write_bytes(data)
+                      assert f'OK sample={i}' in ctl('now')
+                  assert 'OK sample=4' in ctl('now')
+                  assert (session / '00000004.diff').stat().st_size == 0
+                  for i in range(5):
+                      dest = base / f'restored-{i}'
+                      r = run([fixture, '-r', session, i, dest])
+                      assert r.returncode == 0, r.stderr
+                      assert dest.read_bytes() == states[min(i, 3)]
+                  history = ctl('diff 2 1')
+                  assert 'sample 2' in history and 'sample 3' in history and 'sample 4' not in history
+                  assert 'ERR' in ctl('diff 1000')
+                  assert 'Commands:' in ctl('period 0')
+                  assert 'ERR' in ctl('pid 9999')
+                  assert 'pid=1001' in ctl('status')
+                  other = run([fixture, '1001', storage])
+                  assert other.returncode != 0
+                  assert 'OK session=' in ctl('pid 1002')
+                  assert 'sample=0' in ctl('status')
+                  assert 'OK' in ctl('period 40')
+                  time.sleep(.25)
+                  status = ctl('status')
+                  assert int(status.split('sample=')[1].split()[0]) >= 3
+                  assert 'OK stopped' in ctl('quit')
+                  mon.wait(5)
+                  assert mon.returncode == 0, mon.stderr.read()
+                  assert not (storage / 'control.sock').exists()
+                  assert not (storage / 'monitor.pid').exists()
+              finally:
+                  if mon.poll() is None: mon.terminate(); mon.wait(5)
+              print('task 6: baseline, add/change/delete, empty diff, restore 0..4, history, PID/period, lock, cleanup: PASS', flush=True)
+          
+              daemon_dir = base / 'daemon'
+              r = run([fixture, '-d', '1002', daemon_dir, '50'])
+              assert r.returncode == 0, r.stderr
+              wait_for(lambda: (daemon_dir / 'monitor.pid').exists())
+              daemon_pid = int((daemon_dir / 'monitor.pid').read_text())
+              try:
+                  assert 'pid=1002' in ctl('status', daemon_dir)
+                  os.kill(daemon_pid, signal.SIGHUP)
+                  assert 'pid=1002' in ctl('status', daemon_dir)
+                  if platform.system() == 'Linux':
+                      fd_count = len(list(Path(f'/proc/{daemon_pid}/fd').iterdir()))
+                      time.sleep(.4)
+                      assert len(list(Path(f'/proc/{daemon_pid}/fd').iterdir())) <= fd_count + 2
+                      assert os.readlink(f'/proc/{daemon_pid}/fd/0') == '/dev/null'
+                  ctl('quit', daemon_dir)
+                  wait_for(lambda: not (daemon_dir / 'control.sock').exists())
+              finally:
+                  try: os.kill(daemon_pid, signal.SIGTERM)
+                  except ProcessLookupError: pass
+              print('task 6: daemon mode, SIGHUP, IPC and cleanup: PASS', flush=True)
+          
+              if platform.system() == 'Linux':
+                  target = subprocess.Popen(['python3', '-u', '-c',
+                      'import mmap,sys; f=open(sys.argv[1],"w+b"); f.truncate(65536); print("ready",flush=True); '
+                      'input(); m=mmap.mmap(f.fileno(),65536); print("mapped",flush=True); input(); m.close(); '
+                      'print("unmapped",flush=True); input()', str(base / 'mapped-data')],
+                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                  assert target.stdout.readline().strip() == 'ready'
+                  live_dir = base / 'live'
+                  live = subprocess.Popen([str(monitor), str(target.pid), str(live_dir), '600000'],
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                  try:
+                      assert live.stdout.readline().startswith('READY')
+                      live_status = ctl('status', live_dir, monitor)
+                      live_session = live_dir / live_status.split('session=')[1].split()[0]
+                      target.stdin.write('\n'); target.stdin.flush()
+                      assert target.stdout.readline().strip() == 'mapped'
+                      assert 'OK' in ctl('now', live_dir, monitor)
+                      assert 'mapped-data' in ctl('diff', live_dir, monitor)
+                      expected = (live_session / 'current.maps').read_bytes()
+                      r = run([monitor, '-r', live_session, '1', base / 'live-restored'])
+                      assert r.returncode == 0 and (base / 'live-restored').read_bytes() == expected
+                      target.stdin.write('\n'); target.stdin.flush()
+                      assert target.stdout.readline().strip() == 'unmapped'
+                      ctl('now', live_dir, monitor)
+                      assert 'mapped-data' in ctl('diff', live_dir, monitor)
+                      ctl('quit', live_dir, monitor)
+                      live.wait(5)
+                  finally:
+                      if live.poll() is None: live.terminate(); live.wait(5)
+                      target.terminate(); target.wait(5)
+                  print('task 6: real Linux /proc, mmap/munmap and exact restoration: PASS', flush=True)
+          
+              files = base / 'files'
+              files.mkdir()
+              (files / 'empty').write_bytes(b'')
+              (files / 'binary').write_bytes(bytes(range(256)) * 8193)
+              (files / 'hello').write_bytes('Привет\n'.encode())
+              (files / 'escape').symlink_to(base / 'restored-0')
+              fifo = base / 'command'
+              serv = subprocess.Popen([str(server), str(files), str(fifo)],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+              try:
+                  assert serv.stdout.readline().startswith('READY')
+                  for name in ['empty', 'binary', 'hello']:
+                      dest = base / ('copy-' + name)
+                      r = run([client, fifo, name, dest])
+                      assert r.returncode == 0, r.stderr
+                      assert digest(dest) == digest(files / name)
+                  for name in ['missing', 'escape', '../restored-0']:
+                      dest = base / 'bad'
+                      assert run([client, fifo, name, dest]).returncode != 0
+                      assert not dest.exists()
+                  old = base / 'old'; old.write_bytes(b'keep')
+                  assert run([client, fifo, 'binary', old]).returncode != 0
+                  assert old.read_bytes() == b'keep'
+          
+                  def download(i):
+                      dest = base / f'parallel-{i}'
+                      r = run([client, fifo, 'binary', dest])
+                      assert r.returncode == 0, r.stderr
+                      assert digest(dest) == digest(files / 'binary')
+                  with concurrent.futures.ThreadPoolExecutor(max_workers=64) as pool:
+                      list(pool.map(download, range(64)))
+                  time.sleep(.2)
+                  if platform.system() == 'Linux':
+                      wait_for(lambda: len(list(Path(f'/proc/{serv.pid}/task').iterdir())) == 1, 12)
+                      assert len(list(Path(f'/proc/{serv.pid}/fd').iterdir())) <= 9
+                      assert len(list(Path(f'/proc/{serv.pid}/task').iterdir())) == 1
+                  def line_from(fd):
+                      data = b''
+                      while not data.endswith(b'\n'):
+                          assert select.select([fd], [], [], 8)[0], 'reply timeout'
+                          data += os.read(fd, 1)
+                      return data
+                  peers = []
+                  reg = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                  try:
+                      for i in range(65):
+                          txpath, rxpath = base / f'tx{i}', base / f'rx{i}'
+                          os.mkfifo(txpath); os.mkfifo(rxpath)
+                          tx = os.open(txpath, os.O_RDWR | os.O_NONBLOCK)
+                          rx = os.open(rxpath, os.O_RDWR | os.O_NONBLOCK)
+                          peers.append((tx, rx))
+                          os.write(reg, f'REGISTER {txpath} {rxpath}\n'.encode())
+                          reply = line_from(rx)
+                          assert reply == b'ACK\n' if i < 64 else reply.startswith(b'ERR')
+                      tx, rx = peers[0]
+                      for _ in range(30):
+                          os.write(tx, b'GET empty\n')
+                          assert line_from(rx) == b'OK 0\n'
+                  finally:
+                      os.close(reg)
+                      for tx, rx in peers:
+                          os.write(tx, b'QUIT\n'); os.close(tx); os.close(rx)
+                  print('task 7: exactly 64 registered clients, 65th rejected, 30 sequential requests: PASS', flush=True)
+                  assert serv.poll() is None
+                  print('task 7: text/binary/empty, errors, no overwrite, 64 concurrent clients, resource cleanup: PASS', flush=True)
+              finally:
+                  serv.terminate()
+                  try:
+                      serv.wait(12)
+                  except subprocess.TimeoutExpired:
+                      serv.kill(); serv.wait(5)
+                      raise
+                  assert serv.returncode == 0, serv.stderr.read()
+                  assert not fifo.exists()
+              print('ALL CHECKS PASSED on', platform.system(), flush=True)
+          ''')
+          PY
+          python3 check.py --root .
+          python3 check.py --root . --sanitize

@@ -520,7 +520,10 @@ jobs:
               clients[slot] = (Client){.tx = tx, .rx = rx, .active = time(NULL)};
               return;
           reject:
-              if (rx >= 0) { (void)write(rx, "ERR registration\n", 17); close(rx); }
+              if (rx >= 0) {
+                  if (write(rx, "ERR registration\n", 17) < 0) perror("registration reply");
+                  close(rx);
+              }
               if (tx >= 0) close(tx);
           }
           
@@ -535,7 +538,8 @@ jobs:
                   return;
               }
               if (strncmp(line, "GET ", 4) || !filename_ok(line + 4)) {
-                  (void)write(c->rx, "ERR request\n", 12); return;
+                  if (write(c->rx, "ERR request\n", 12) != 12) c->closing = 1;
+                  return;
               }
               Job *j = malloc(sizeof(*j));
               if (!j) { c->closing = 1; return; }
@@ -637,7 +641,10 @@ jobs:
           
           static void cleanup(void)
           {
-              if (tx >= 0) { (void)write(tx, "QUIT\n", 5); close(tx); }
+              if (tx >= 0) {
+                  if (write(tx, "QUIT\n", 5) < 0) perror("QUIT");
+                  close(tx);
+              }
               if (rx >= 0) close(rx);
               if (out >= 0) { close(out); if (!complete) unlink(output); }
               if (*txpath) unlink(txpath);

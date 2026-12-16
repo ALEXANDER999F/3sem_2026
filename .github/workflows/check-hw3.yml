@@ -1,0 +1,537 @@
+name: Task 3 Linux measurements
+on:
+  push:
+    branches: [hw-3-linux-checks]
+permissions: {}
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Measure IPC with default and increased limits
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          Path('common.h').write_text(r'''#ifndef COMMON_H
+          #define COMMON_H
+          #define _POSIX_C_SOURCE 200809L
+          #define _FILE_OFFSET_BITS 64
+          #ifdef __APPLE__
+          #define _DARWIN_C_SOURCE
+          #endif
+          #include <errno.h>
+          #include <fcntl.h>
+          #include <signal.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/wait.h>
+          #include <time.h>
+          #include <unistd.h>
+          
+          static int input, output;
+          static size_t block_size;
+          static pid_t child = -1;
+          static void cleanup(void);
+          
+          static void fail(const char *message)
+          {
+              perror(message);
+              cleanup(); /* Удаление очереди/семафоров будит второй процесс при ошибке. */
+              if (child > 0) {
+                  kill(child, SIGKILL);
+                  while (waitpid(child, NULL, 0) == -1 && errno == EINTR) {}
+              }
+              exit(1);
+          }
+          
+          static void prepare(int argc, char **argv)
+          {
+              if (argc != 4) {
+                  fprintf(stderr, "Usage: %s input output buffer_bytes\n", argv[0]);
+                  exit(1);
+              }
+              char *end;
+              errno = 0;
+              unsigned long long size = strtoull(argv[3], &end, 10);
+              if (errno || *end || argv[3][0] == '-' || size == 0 || size > SIZE_MAX / 2) {
+                  fprintf(stderr, "Invalid buffer size\n");
+                  exit(1);
+              }
+              block_size = (size_t)size;
+              if (atexit(cleanup) != 0)
+                  exit(1);
+              if (signal(SIGPIPE, SIG_IGN) == SIG_ERR)
+                  fail("signal");
+              input = open(argv[1], O_RDONLY);
+              if (input == -1)
+                  fail("input");
+              output = open(argv[2], O_WRONLY | O_CREAT | O_EXCL, 0666);
+              if (output == -1)
+                  fail("output (use a new file)");
+          }
+          
+          static ssize_t read_block(int fd, void *buffer, size_t size)
+          {
+              size_t used = 0;
+              while (used < size) {
+                  ssize_t n = read(fd, (char *)buffer + used, size - used);
+                  if (n == -1 && errno == EINTR)
+                      continue;
+                  if (n == -1)
+                      fail("read");
+                  if (n == 0)
+                      break;
+                  used += (size_t)n;
+              }
+              return (ssize_t)used;
+          }
+          
+          static void write_all(int fd, const void *buffer, size_t size)
+          {
+              size_t used = 0;
+              while (used < size) {
+                  ssize_t n = write(fd, (const char *)buffer + used, size - used);
+                  if (n == -1 && errno == EINTR)
+                      continue;
+                  if (n <= 0) {
+                      if (n == 0) errno = EIO;
+                      fail("write");
+                  }
+                  used += (size_t)n;
+              }
+          }
+          
+          static double now(void)
+          {
+              struct timespec t;
+              if (clock_gettime(CLOCK_MONOTONIC, &t) == -1)
+                  fail("clock_gettime");
+              return (double)t.tv_sec + t.tv_nsec / 1e9;
+          }
+          
+          static void finish(double start)
+          {
+              int status;
+              pid_t result;
+              do {
+                  result = waitpid(child, &status, 0);
+              } while (result == -1 && errno == EINTR);
+              if (result == -1)
+                  fail("waitpid");
+              child = -1;
+              if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                  fprintf(stderr, "Receiver failed\n");
+                  exit(1);
+              }
+              printf("%.6f\n", now() - start);
+          }
+          #endif
+          ''')
+          Path('fifo.c').write_text(r'''#ifdef __linux__
+          #define _GNU_SOURCE
+          #endif
+          #include "common.h"
+          #include <limits.h>
+          #include <sys/stat.h>
+          
+          static char directory[] = "/tmp/task3-XXXXXX";
+          static char path[128];
+          static int created = 0;
+          
+          static void cleanup(void)
+          {
+              if (created) {
+                  unlink(path);
+                  rmdir(directory);
+                  created = 0;
+              }
+          }
+          
+          int main(int argc, char **argv)
+          {
+              prepare(argc, argv);
+              if (mkdtemp(directory) == NULL)
+                  fail("mkdtemp");
+              created = 1;
+              snprintf(path, sizeof(path), "%s/data", directory);
+              if (mkfifo(path, 0600) == -1)
+                  fail("mkfifo");
+              int reader = open(path, O_RDONLY | O_NONBLOCK);
+              if (reader == -1)
+                  fail("open FIFO reader");
+              int writer = open(path, O_WRONLY | O_NONBLOCK);
+              if (writer == -1)
+                  fail("open FIFO writer");
+          #ifdef F_SETPIPE_SZ
+              const char *setting = getenv("FIFO_BYTES");
+              if (setting) {
+                  char *end;
+                  errno = 0;
+                  long bytes = strtol(setting, &end, 10);
+                  if (errno || !*setting || *end || bytes < 1 || bytes > INT_MAX) {
+                      errno = EINVAL;
+                      fail("FIFO_BYTES");
+                  }
+                  if (fcntl(writer, F_SETPIPE_SZ, (int)bytes) == -1)
+                      fail("F_SETPIPE_SZ");
+              }
+              int capacity = fcntl(writer, F_GETPIPE_SZ);
+              if (capacity == -1) fail("F_GETPIPE_SZ");
+              fprintf(stderr, "FIFO capacity: %d bytes\n", capacity);
+          #endif
+              if (fcntl(reader, F_SETFL, 0) == -1 || fcntl(writer, F_SETFL, 0) == -1)
+                  fail("fcntl");
+              unsigned char *buffer = malloc(block_size);
+              if (buffer == NULL)
+                  fail("malloc");
+          
+              double start = now();
+              child = fork();
+              if (child == -1)
+                  fail("fork");
+              if (child == 0) {
+                  close(input);
+                  close(writer);
+                  ssize_t n;
+                  while ((n = read_block(reader, buffer, block_size)) > 0)
+                      write_all(output, buffer, (size_t)n);
+                  close(reader);
+                  if (close(output) == -1)
+                      fail("close");
+                  _exit(0);
+              }
+              close(output);
+              close(reader);
+              ssize_t n;
+              while ((n = read_block(input, buffer, block_size)) > 0)
+                  write_all(writer, buffer, (size_t)n);
+              close(writer); /* После этого получатель увидит EOF. */
+              close(input);
+              finish(start);
+              free(buffer);
+              return 0;
+          }
+          ''')
+          Path('mq.c').write_text(r'''#include "common.h"
+          #include <sys/ipc.h>
+          #include <sys/msg.h>
+          
+          static int queue = -1;
+          static struct Message {
+              long type;
+              unsigned char data[];
+          } *message;
+          
+          static void cleanup(void)
+          {
+              if (queue != -1) {
+                  msgctl(queue, IPC_RMID, NULL);
+                  queue = -1;
+              }
+          }
+          
+          static void send_message(size_t size)
+          {
+              int result;
+              do {
+                  result = msgsnd(queue, message, size, 0);
+              } while (result == -1 && errno == EINTR);
+              if (result == -1)
+                  fail("msgsnd");
+          }
+          
+          static ssize_t receive_message(size_t size)
+          {
+              ssize_t n;
+              do {
+                  n = msgrcv(queue, message, size, 1, 0);
+              } while (n == -1 && errno == EINTR);
+              if (n == -1)
+                  fail("msgrcv");
+              return n;
+          }
+          
+          int main(int argc, char **argv)
+          {
+              prepare(argc, argv);
+              queue = msgget(IPC_PRIVATE, IPC_CREAT | 0600);
+              if (queue == -1)
+                  fail("msgget");
+              struct msqid_ds info;
+              if (msgctl(queue, IPC_STAT, &info) == -1)
+                  fail("msgctl");
+              fprintf(stderr, "Queue capacity: %zu bytes\n", (size_t)info.msg_qbytes);
+              size_t payload = block_size < info.msg_qbytes ? block_size : info.msg_qbytes;
+              message = calloc(1, sizeof(*message) + payload);
+              unsigned char *buffer = malloc(block_size);
+              if (message == NULL || buffer == NULL)
+                  fail("malloc");
+              message->type = 1;
+              /* Пробуем сообщение в своей пустой очереди, не меняя системные лимиты. */
+              while (msgsnd(queue, message, payload, IPC_NOWAIT) == -1) {
+                  if (errno == EINTR)
+                      continue;
+                  if ((errno != EINVAL && errno != EAGAIN) || payload <= 1)
+                      fail("message size probe");
+                  payload /= 2;
+              }
+              receive_message(payload);
+              fprintf(stderr, "Message payload: %zu bytes\n", payload);
+          
+              double start = now();
+              child = fork();
+              if (child == -1)
+                  fail("fork");
+              if (child == 0) {
+                  close(input);
+                  size_t used = 0;
+                  ssize_t n;
+                  while ((n = receive_message(payload)) > 0) {
+                      if ((size_t)n > block_size - used) {
+                          errno = EIO;
+                          fail("message boundary");
+                      }
+                      memcpy(buffer + used, message->data, (size_t)n);
+                      used += (size_t)n;
+                      if (used == block_size) {
+                          write_all(output, buffer, used);
+                          used = 0;
+                      }
+                  }
+                  write_all(output, buffer, used);
+                  if (close(output) == -1)
+                      fail("close");
+                  _exit(0);
+              }
+              close(output);
+              ssize_t n;
+              while ((n = read_block(input, buffer, block_size)) > 0) {
+                  for (size_t offset = 0; offset < (size_t)n;) {
+                      size_t part = (size_t)n - offset;
+                      if (part > payload)
+                          part = payload;
+                      memcpy(message->data, buffer + offset, part);
+                      send_message(part);
+                      offset += part;
+                  }
+              }
+              send_message(0); /* Пустое сообщение означает конец файла. */
+              close(input);
+              finish(start);
+              free(buffer);
+              free(message);
+              return 0;
+          }
+          ''')
+          Path('shm.c').write_text(r'''#include "common.h"
+          #include <sys/ipc.h>
+          #include <sys/sem.h>
+          #include <sys/shm.h>
+          
+          static int memory_id = -1, semaphore_id = -1;
+          static struct Shared {
+              size_t size;
+              unsigned char data[];
+          } *shared = (void *)-1;
+          
+          static void cleanup(void)
+          {
+              if (shared != (void *)-1) {
+                  shmdt(shared);
+                  shared = (void *)-1;
+              }
+              if (memory_id != -1) {
+                  shmctl(memory_id, IPC_RMID, NULL);
+                  memory_id = -1;
+              }
+              if (semaphore_id != -1) {
+                  semctl(semaphore_id, 0, IPC_RMID);
+                  semaphore_id = -1;
+              }
+          }
+          
+          static void change(unsigned short number, short value)
+          {
+              struct sembuf operation = {number, value, 0};
+              int result;
+              do {
+                  result = semop(semaphore_id, &operation, 1);
+              } while (result == -1 && errno == EINTR);
+              if (result == -1)
+                  fail("semop");
+          }
+          
+          int main(int argc, char **argv)
+          {
+              prepare(argc, argv);
+              memory_id = shmget(IPC_PRIVATE, sizeof(*shared) + block_size, IPC_CREAT | 0600);
+              if (memory_id == -1)
+                  fail("shmget");
+              shared = shmat(memory_id, NULL, 0);
+              if (shared == (void *)-1)
+                  fail("shmat");
+              semaphore_id = semget(IPC_PRIVATE, 2, IPC_CREAT | 0600);
+              if (semaphore_id == -1)
+                  fail("semget");
+              unsigned short values[2] = {1, 0}; /* 0 — свободный буфер, 1 — готовые данные. */
+              union { int val; struct semid_ds *buf; unsigned short *array; } arg;
+              arg.array = values;
+              if (semctl(semaphore_id, 0, SETALL, arg) == -1)
+                  fail("semctl");
+          
+              double start = now();
+              child = fork();
+              if (child == -1)
+                  fail("fork");
+              if (child == 0) {
+                  close(input);
+                  for (;;) {
+                      change(1, -1);
+                      if (shared->size == 0)
+                          break;
+                      write_all(output, shared->data, shared->size);
+                      change(0, 1);
+                  }
+                  shmdt(shared);
+                  if (close(output) == -1)
+                      fail("close");
+                  _exit(0);
+              }
+              close(output);
+              for (;;) {
+                  change(0, -1);
+                  shared->size = (size_t)read_block(input, shared->data, block_size);
+                  change(1, 1);
+                  if (shared->size == 0)
+                      break;
+              }
+              close(input);
+              finish(start);
+              return 0;
+          }
+          ''')
+          Path('measure.py').write_text(r'''import fcntl
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import platform
+          import random
+          import re
+          import statistics
+          import subprocess
+          import tempfile
+          
+          ROOT = Path(__file__).resolve().parent
+          METHODS = ('shm', 'mq', 'fifo')
+          
+          def command(args, **kw):
+              return subprocess.run([str(x) for x in args], check=True, capture_output=True,
+                                    text=True, timeout=180, **kw)
+          
+          def md5(path):
+              h = hashlib.md5()
+              with path.open('rb') as f:
+                  for block in iter(lambda: f.read(1024 * 1024), b''):
+                      h.update(block)
+              return h.hexdigest()
+          
+          def limits():
+              return {key: int(Path('/proc/sys/kernel', key).read_text()) for key in ('msgmax', 'msgmnb')}
+          
+          def configure(values):
+              command(['sudo', '-n', 'sysctl', '-q', '-w', *[f'kernel.{k}={v}' for k, v in values.items()]])
+              assert limits() == values
+          
+          def ipc_state():
+              return {name: Path('/proc/sysvipc', name).read_text() for name in ('msg', 'sem', 'shm')}
+          
+          for name in METHODS:
+              command(['cc', '-std=c11', '-O2', '-Wall', '-Wextra', '-Wpedantic', '-Werror',
+                       ROOT / (name + '.c'), '-o', ROOT / name])
+          old = limits()
+          before = ipc_state()
+          rows = []
+          with tempfile.TemporaryDirectory(prefix='task3-linux-') as tmp:
+              folder = Path(tmp)
+              probe = folder / 'probe'
+              os.mkfifo(probe, 0o600)
+              fd = os.open(probe, os.O_RDWR | os.O_NONBLOCK)
+              capacity = fcntl.fcntl(fd, fcntl.F_GETPIPE_SZ)
+              bigger = min(capacity * 4, int(Path('/proc/sys/fs/pipe-max-size').read_text()))
+              actual = fcntl.fcntl(fd, fcntl.F_SETPIPE_SZ, bigger)
+              assert actual > capacity
+              os.close(fd); probe.unlink()
+              sizes = [old['msgmax'], max(capacity, old['msgmax'] * 2), max(capacity * 32, actual * 8)]
+              settings = {'default': dict(old), 'raised': {'msgmax': old['msgmax'] * 8, 'msgmnb': old['msgmnb'] * 16}}
+              source = folder / 'input.bin'
+              chunk = bytes(range(256)) * 4096
+              with source.open('wb') as f:
+                  for _ in range(512): f.write(chunk)
+                  f.write(chunk[:17])
+              expected = md5(source)
+              destination = folder / 'output.bin'
+              empty = folder / 'empty.bin'; empty.write_bytes(b'')
+          
+              def transfer(setting, method, size, path=source):
+                  env = dict(os.environ)
+                  env.pop('FIFO_BYTES', None)
+                  if setting == 'raised': env['FIFO_BYTES'] = str(actual)
+                  r = command([ROOT / method, path, destination, size], env=env)
+                  assert destination.stat().st_size == path.stat().st_size
+                  assert md5(destination) == (expected if path == source else md5(path))
+                  destination.unlink()
+                  message = re.search(r'Message payload: (\d+)', r.stderr)
+                  queue = re.search(r'Queue capacity: (\d+)', r.stderr)
+                  pipe = re.search(r'FIFO capacity: (\d+)', r.stderr)
+                  if queue: assert int(queue[1]) == settings[setting]['msgmnb']
+                  if pipe: assert int(pipe[1]) == (actual if setting == 'raised' else capacity)
+                  if message: assert int(message[1]) == min(size, settings[setting]['msgmax'], settings[setting]['msgmnb'])
+                  return float(r.stdout), int(message[1]) if message else None
+          
+              try:
+                  for setting in settings:
+                      configure(settings[setting])
+                      for method in METHODS:
+                          transfer(setting, method, sizes[1], empty)
+                          transfer(setting, method, sizes[1])
+                  jobs = [(s, m, size, repeat) for s in settings for m in METHODS for size in sizes for repeat in range(1, 4)]
+                  random.Random(42).shuffle(jobs)
+                  current = None
+                  for index, (setting, method, size, repeat) in enumerate(jobs, 1):
+                      if setting != current:
+                          configure(settings[setting]); current = setting
+                      seconds, payload = transfer(setting, method, size)
+                      rows.append([setting, method, size, repeat, seconds, payload])
+                      print(f'{index}/54 {setting} {method} {size}: {seconds:.6f} s, MD5 OK', flush=True)
+              finally:
+                  configure(old)
+              assert ipc_state() == before, 'IPC objects leaked'
+              metadata = {'system': platform.platform(), 'os': platform.freedesktop_os_release()['PRETTY_NAME'],
+                          'cpu': next(line.split(':', 1)[1].strip() for line in Path('/proc/cpuinfo').read_text().splitlines() if line.startswith('model name')),
+                          'logical_cpus': os.cpu_count(), 'available_cpus': len(os.sched_getaffinity(0)),
+                          'compiler': command(['cc', '--version']).stdout.splitlines()[0],
+                          'file_bytes': source.stat().st_size, 'md5': expected, 'buffers': sizes,
+                          'fifo_default': capacity, 'fifo_raised': actual, 'mq_limits': settings,
+                          'repeats': 3, 'shuffle_seed': 42, 'verified_transfers': 66,
+                          'timing': 'fork + read + IPC + write + wait, no fsync; IPC setup and MD5 excluded',
+                          'warmup': 'one full transfer per method and setting; mixed order across settings',
+                          'ipc_cleanup': 'no leaked SYS V objects; system limits restored'}
+          result = {'metadata': metadata, 'columns': ['limits', 'method', 'buffer_bytes', 'repeat', 'seconds', 'message_bytes'], 'rows': rows}
+          (ROOT / 'results.json').write_text(json.dumps(result, indent=2) + '\n')
+          summary = '# Task 3: Linux measurements\n\n'
+          summary += '|Limits|Method|Buffer (bytes)|Median (s)|Min (s)|Max (s)|\n|---|---|---:|---:|---:|---:|\n'
+          for setting in settings:
+              for method in METHODS:
+                  for size in sizes:
+                      times = [r[4] for r in rows if r[:3] == [setting, method, size]]
+                      summary += f'|{setting}|{method}|{size}|{statistics.median(times):.6f}|{min(times):.6f}|{max(times):.6f}|\n'
+          summary += '\nAll 54 measurements and 12 warmup/empty-file transfers passed MD5 and size checks.\n\n```json\n' + json.dumps(result, separators=(',', ':')) + '\n```\n'
+          Path(os.environ['GITHUB_STEP_SUMMARY']).write_text(summary)
+          print('ALL 54 MEASUREMENTS PASSED; limits restored; no IPC leaks', flush=True)
+          ''')
+          PY
+          python3 measure.py
